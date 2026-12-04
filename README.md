@@ -12,6 +12,19 @@
 
 无法核实的槽返回 `status: "pending_check"`（待查），三份名单为 `null`，其余槽照常返回。
 
+**批量写键**：订单服务一次更新同一订单的多个缓存键（用 `{order-id}` hash tag 保证同槽）时，
+`POST /api/slots/{slot}/batch-write` 接收一组 `{key,value}`，整批在**同一个节点的一个事务**内
+一次生效，响应返回实际写入节点：
+
+- 迁槽前（台账 `source_owned`）→ 整批写源 `node-a`；切槽后（`target_owned`）→ 整批写目标 `node-b`；
+- 迁移中（`migrating`）→ 逐键按源端存留路由：**源端还留着的键归源，其余归目标**；
+- 键跨槽（`422 batch_slot_mismatch`）、整批需写不同节点（`409 batch_cross_node`）或提交失败
+  （`500 batch_commit_failed`）时，**整批键值保持原样**并返回结构化原因；
+- 被批量写改过的**源键**，单键删源与整槽删源都会强制确认目标端已有同值最新值：
+  目标缺失 / sha 不一致 / 读故障无法核实 → 拒绝删除、保留该键并说明（整槽时进入 `blocked`）。
+
+另有不依赖路径槽的订单服务入口 `POST /api/batch-write`（槽由同批键推导）。
+
 ## 快速开始（Docker Compose，推荐）
 
 ```bash
@@ -47,7 +60,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 打开 <http://localhost:8000/docs>，按标签分组操作；或直接用脚本：
 
 ```bash
-bash scripts/smoke.sh                 # 自动等待服务并跑 27 项端到端断言
+bash scripts/smoke.sh                 # 自动等待服务并跑 52 项端到端断言（含批量写）
 # 或： python3 scripts/smoke.py
 ```
 
@@ -83,6 +96,54 @@ curl -s $B/api/inventory | python3 -m json.tool
 curl -s -X DELETE $B/api/drill/faults
 ```
 
+## 批量写键主线（订单 batch-001，槽 4877）
+
+```bash
+B=http://localhost:8000
+curl -s -X POST $B/api/drill/reset -H 'Content-Type: application/json' -d '{}'
+
+# 1) 迁槽前：4 个同 tag 键整批写源 node-a，单事务一次生效，响应返回写入节点
+curl -s -X POST $B/api/slots/4877/batch-write -H 'Content-Type: application/json' -d '{
+  "items":[
+    {"key":"order:{batch-001}:meta","value":"{\"status\":\"paid\",\"seq\":1}"},
+    {"key":"order:{batch-001}:items","value":"[{\"sku\":\"SKU-A1\"}]"},
+    {"key":"order:{batch-001}:payment","value":"{\"channel\":\"alipay\"}"},
+    {"key":"order:{batch-001}:shipping","value":"{\"carrier\":\"sf\"}"}]}' | python3 -m json.tool
+# -> 200 {"slot":4877,"node":"node-a","nodes":["node-a"],"phase":"source_owned",
+#         "batch_id":"batch-...","cluster_version":1,"items":[...4 个 updated...]}
+
+# 2) 键跨槽 -> 422 batch_slot_mismatch，整批原样（cart:user:1001 实际在槽 3725）
+curl -s -i -X POST $B/api/slots/4877/batch-write -H 'Content-Type: application/json' -d '{
+  "items":[{"key":"order:{batch-001}:meta","value":"x"},{"key":"cart:user:1001","value":"y"}]}'
+
+# 3) 同槽键分属两端：meta 已删源归 node-b，items 仍在 node-a -> 409 batch_cross_node 整批拒绝
+curl -s -X POST $B/api/migration/replicate -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:meta"}'
+curl -s -X POST $B/api/migration/delete-source -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:meta"}'
+curl -s -X POST $B/api/migration/replicate -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:items"}'
+curl -s -i -X POST $B/api/slots/4877/batch-write -H 'Content-Type: application/json' -d '{
+  "items":[{"key":"order:{batch-001}:meta","value":"{\"seq\":9}"},
+           {"key":"order:{batch-001}:items","value":"[{\"sku\":\"X\"}]"}]}'
+
+# 4) 复制后改值再删源：批量改 payment 后目标仍是旧值 -> 删源被强制 409 拦截；
+#    重新复制最新值后删源成功（单键与 /api/slots/4877/delete-source 整槽同规则）
+curl -s -X POST $B/api/migration/replicate -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:payment"}'
+curl -s -X POST $B/api/slots/4877/batch-write -H 'Content-Type: application/json' \
+  -d '{"items":[{"key":"order:{batch-001}:payment","value":"{\"seq\":42}"}]}'
+curl -s -i -X POST $B/api/migration/delete-source -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:payment"}'   # -> 409 target_value_mismatch batch_modified=true
+curl -s -X POST $B/api/migration/replicate -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:payment"}'
+curl -s -X POST $B/api/migration/delete-source -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:payment"}'   # -> 200 deleted batch_write_confirmed=true
+```
+
+打开 <http://localhost:8000/docs>，在 **`05-批量写键`** 分组下可直接试跑上述接口；
+首页 `/` 也有“批量写键演示”三个一键按钮（整批写、跨节点拒绝、复制后改值再删源）。
+
 ## API 一览
 
 | 方法与路径 | 作用 |
@@ -91,14 +152,16 @@ curl -s -X DELETE $B/api/drill/faults
 | `GET /` | 内置清点面板（三份名单 + 一键迁移/故障演示，原生 JS） |
 | `GET /docs` / `/redoc` / `/openapi.json` | Swagger / ReDoc / OpenAPI |
 | `GET /api/overview` | 双节点键数、槽数、故障、跟踪槽数 |
-| `GET /api/slots` / `GET /api/slots/{slot}` | 槽位阶段与计数摘要/详情 |
+| `GET /api/slots` / `GET /api/slots/{slot}` | 槽位阶段与计数摘要/详情（详情含台账登记与 `batch_marks` 批量写标记） |
 | `GET /api/keys?node=node-a\|node-b&slot=&key=` | 直接查看某节点 SQLite 库存 |
 | `GET /api/inventory[?slot=N]` | **同点清点全部（或单个）已跟踪槽**，返回快照信封 |
 | `GET /api/inventory/slots/{slot}` | 单槽同点清点 |
 | `POST /api/migration/replicate` | 复制单键 源→目标（不删源，幂等） |
-| `POST /api/migration/delete-source` | 删源单键；目标无键 → `409 target_key_missing`；可选 `require_value_match` |
+| `POST /api/migration/delete-source` | 删源单键；目标无键 → `409 target_key_missing`；可选 `require_value_match`；**批量写改过的键强制同值确认** |
 | `POST /api/slots/{slot}/replicate` | 整槽复制源端全部键 |
-| `POST /api/slots/{slot}/delete-source` | 整槽逐键守卫删源，未满足者列入 `blocked` |
+| `POST /api/slots/{slot}/delete-source` | 整槽逐键守卫删源，未满足者列入 `blocked`（含批量写确认失败） |
+| `POST /api/slots/{slot}/batch-write` | **批量写键**：同槽一组键值单事务整批生效，返回写入节点；跨槽 422 / 跨节点 409 / 提交失败 500 整批回滚 |
+| `POST /api/batch-write` | 顶层批量写，槽由同批键（共享 hash tag）推导，规则同上 |
 | `POST /api/drill/reset` | 清空库存/台账/故障并重新灌入 21 个样例键（17 个槽） |
 | `POST /api/drill/seed` | 幂等补齐样例键 |
 | `POST /api/drill/keys` | 追加自定义样例键（自动 CRC16 算槽并登记） |
@@ -123,9 +186,10 @@ curl -s -X DELETE $B/api/drill/faults
 
 ```bash
 pip install -r requirements-dev.txt
-pytest tests/ -v          # 27 个用例：算法、流程、守卫、待查、并发交错、冒烟子进程
-bash scripts/smoke.sh     # 对已启动服务的 27 项端到端断言
+pytest tests/ -v          # 42 个用例：算法、流程、守卫、待查、批量写、并发交错、冒烟子进程
+bash scripts/smoke.sh     # 对已启动服务的 52 项端到端断言（含批量写 25 项）
 ruff check app tests scripts/smoke.py   # lint（B008 为 FastAPI Depends 惯用法，已配置忽略）
 ```
 
-详细实现说明、实测结果与未完成项见 **[DELIVERY.md](DELIVERY.md)**。
+批量写语义的专项测试在 `tests/test_batch_write.py`（15 个用例，含真实 uvicorn 交错收敛与多形态请求兼容）；
+完整实现说明、实测结果与未完成项见 **[DELIVERY.md](DELIVERY.md)**。

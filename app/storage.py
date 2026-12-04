@@ -97,6 +97,9 @@ class NodeStore:
         # —— 演练故障开关：用于制造“没法核实的槽” ——
         self.node_read_fault = False
         self.slot_faults: set[int] = set()
+        # 测试/演练用：下一次 put_keys_batch 在提交前模拟提交失败（一次性），
+        # 用于验证整批事务回滚、键值保持原样。
+        self.fail_next_batch_commit = False
 
     # ------------------------------------------------------------------ basic
     def close(self) -> None:
@@ -175,6 +178,64 @@ class NodeStore:
             self._conn.commit()
             return False, changed
 
+    def put_keys_batch(
+        self,
+        slot: int,
+        items: list[tuple[str, str]],
+        origin_node: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """同节点批量写：**一个事务**内完成全部 upsert，最后一次提交。
+
+        任一条语句失败或提交失败都会 ``ROLLBACK``，整批键值保持调用前原样
+        （配合服务层全局锁，清点也不可能看到半批）。返回每项的
+        ``{key, inserted, changed, value_sha256}``，顺序与入参一致。
+        """
+        ts = now_iso()
+        origin = origin_node or self.node_id
+        results: list[dict[str, Any]] = []
+        with self._lock:
+            try:
+                for key, value in items:
+                    digest = sha256_text(value)
+                    row = self._conn.execute(
+                        "SELECT value_sha256 FROM keys WHERE key = ?", (key,)
+                    ).fetchone()
+                    if row is None:
+                        self._conn.execute(
+                            """
+                            INSERT INTO keys (key, slot, value, value_sha256, origin_node,
+                                              created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (key, slot, value, digest, origin, ts, ts),
+                        )
+                        results.append(
+                            {"key": key, "inserted": True, "changed": True, "value_sha256": digest}
+                        )
+                    else:
+                        changed = row["value_sha256"] != digest
+                        self._conn.execute(
+                            """
+                            UPDATE keys
+                               SET slot = ?, value = ?, value_sha256 = ?, origin_node = ?,
+                                   updated_at = ?
+                             WHERE key = ?
+                            """,
+                            (slot, value, digest, origin, ts, key),
+                        )
+                        results.append(
+                            {"key": key, "inserted": False, "changed": changed, "value_sha256": digest}
+                        )
+                if self.fail_next_batch_commit:
+                    # 演练注入：模拟提交阶段存储故障；下面的 except 负责回滚。
+                    self.fail_next_batch_commit = False
+                    raise sqlite3.OperationalError("simulated batch commit failure (drill injection)")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return results
+
     def delete_key(self, key: str) -> bool:
         """删除键，返回是否确实删除了一行。"""
         with self._lock:
@@ -192,12 +253,25 @@ class NodeStore:
     def _row_to_key(row: sqlite3.Row) -> KeyRow:
         return KeyRow(**{c: row[c] for c in KEY_COLUMNS})
 
-    def get_key(self, key: str, *, check_fault: bool = False) -> KeyRow | None:
+    def get_key(self, key: str, *, check_fault: bool = False, slot: int | None = None) -> KeyRow | None:
+        if check_fault:
+            # 删源前的“目标端最新值确认”必须能识别演练注入的读阻断/真实不可核实状态。
+            self._check_readable(slot if slot is not None else self._infer_slot(key))
         with self._lock:
             row = self._conn.execute(
                 f"SELECT {', '.join(KEY_COLUMNS)} FROM keys WHERE key = ?", (key,)
             ).fetchone()
             return self._row_to_key(row) if row else None
+
+    @staticmethod
+    def _infer_slot(key: str) -> int | None:
+        # 延迟导入避免存储层与槽位算法之间的导入环；仅用于故障开关按槽判定。
+        from .redis_slots import key_slot
+
+        try:
+            return key_slot(key)
+        except ValueError:
+            return None
 
     def list_slot(self, slot: int, *, check_fault: bool = True) -> list[KeyRow]:
         if check_fault:
@@ -361,8 +435,19 @@ class ControlStore:
                 version   INTEGER NOT NULL DEFAULT 0,
                 detail    TEXT
             );
+            CREATE TABLE IF NOT EXISTS batch_key_marks (
+                slot             INTEGER NOT NULL,
+                key              TEXT NOT NULL,
+                batch_id         TEXT NOT NULL,
+                node             TEXT NOT NULL,
+                value_sha256     TEXT NOT NULL,
+                created_at       TEXT NOT NULL,
+                updated_at       TEXT NOT NULL,
+                PRIMARY KEY (slot, key)
+            );
             CREATE INDEX IF NOT EXISTS idx_events_slot ON events(slot);
             CREATE INDEX IF NOT EXISTS idx_events_key ON events(key);
+            CREATE INDEX IF NOT EXISTS idx_batch_marks_slot ON batch_key_marks(slot);
             """
         )
         self._conn.execute(
@@ -395,6 +480,7 @@ class ControlStore:
         with self._lock:
             self._conn.execute("DELETE FROM events")
             self._conn.execute("DELETE FROM slot_registry")
+            self._conn.execute("DELETE FROM batch_key_marks")
             self._conn.execute(
                 "UPDATE meta SET value = '0' WHERE key = 'cluster_version'"
             )
@@ -491,6 +577,57 @@ class ControlStore:
                 "SELECT * FROM slot_registry ORDER BY slot"
             ).fetchall()
             return [dict(r) for r in rows]
+
+    # ------------------------------------------------------- batch write marks
+    def upsert_batch_mark(
+        self,
+        slot: int,
+        key: str,
+        batch_id: str,
+        value_sha256: str,
+        node: str,
+    ) -> None:
+        """登记/刷新一个“被批量写改过”的键标记（每键一行，多次批量写刷新）。"""
+        ts = now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO batch_key_marks (slot, key, batch_id, node, value_sha256,
+                                              created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(slot, key) DO UPDATE SET
+                    batch_id = excluded.batch_id,
+                    node = excluded.node,
+                    value_sha256 = excluded.value_sha256,
+                    updated_at = excluded.updated_at
+                """,
+                (slot, key, batch_id, node, value_sha256, ts, ts),
+            )
+            self._conn.commit()
+
+    def get_batch_mark(self, key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM batch_key_marks WHERE key = ?", (key,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_batch_marks(self, slot: int | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if slot is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM batch_key_marks ORDER BY slot, key"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM batch_key_marks WHERE slot = ? ORDER BY key", (slot,)
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_batch_mark(self, key: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM batch_key_marks WHERE key = ?", (key,))
+            self._conn.commit()
 
     # ------------------------------------------------------------------ events
     def record_event(

@@ -32,6 +32,8 @@ def test_docs_and_openapi_served(client: TestClient) -> None:
         "/api/migration/delete-source",
         "/api/slots/{slot}/replicate",
         "/api/slots/{slot}/delete-source",
+        "/api/slots/{slot}/batch-write",
+        "/api/batch-write",
         "/api/drill/faults",
     ]:
         assert expected in paths, f"missing path {expected}"

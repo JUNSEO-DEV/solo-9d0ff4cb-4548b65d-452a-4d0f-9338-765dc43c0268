@@ -21,6 +21,9 @@ from . import __version__
 from .config import default_data_dir, seed_on_startup
 from .models import (
     AddKeyRequest,
+    BatchWriteAnyRequest,
+    BatchWriteRequest,
+    BatchWriteResult,
     DeleteSourceRequest,
     FaultRequest,
     Health,
@@ -40,6 +43,7 @@ TAGS = [
     {"name": "02-同点清点", "description": "每槽三份名单：只在源端 / 只在目标端 / 两边都有；待查槽位"},
     {"name": "03-迁槽步骤", "description": "复制与删源分步操作；目标端有键才能删源"},
     {"name": "04-演练数据与故障", "description": "样例数据重置/补键、待查故障注入、审计事件"},
+    {"name": "05-批量写键", "description": "同一订单的多个同槽缓存键整批原子写：按迁槽阶段路由源/目标，跨槽或跨节点整批拒绝"},
 ]
 
 
@@ -76,6 +80,12 @@ def create_app(drill: Drill | None = None) -> FastAPI:
             "`source_only`（只在源端/还没复制）、`both`（已复制仍留源）、"
             "`target_only`（已删源/归目标）。无法核实的槽返回 `status=pending_check`，"
             "名单为 `null`，其余槽照常返回。\n\n"
+            "**批量写键** `POST /api/slots/{slot}/batch-write` 接收一组同槽键值，"
+            "在单个节点的一个事务内整批一次生效，成功响应返回写入节点："
+            "迁槽前写源 `node-a`，切槽后写目标 `node-b`，迁移中按“源端还留着的键归源、"
+            "其余归目标”逐键路由；若键跨槽、整批需写不同节点或提交失败，整批保持原样并返回原因。"
+            "被批量写改过的源键，单键/整槽删源时都会强制先确认目标端已有同值最新值，"
+            "确认不了（缺失/值滞后/读故障）则保留该键并说明。\n\n"
             "建议按首页 `/` 的 curl 流程或 `scripts/smoke.sh` 试跑。"
         ),
         openapi_tags=TAGS,
@@ -140,7 +150,12 @@ def create_app(drill: Drill | None = None) -> FastAPI:
             )
         else:
             summary = summaries[slot]
-        return {"slot": slot, "summary": summary.model_dump(), "registry": drill.control.get_slot(slot)}
+        return {
+            "slot": slot,
+            "summary": summary.model_dump(),
+            "registry": drill.control.get_slot(slot),
+            "batch_marks": drill.control.list_batch_marks(slot),
+        }
 
     @app.get("/api/keys", tags=["01-总览"], summary="直接查看某节点 SQLite 库存中的键")
     def list_keys(
@@ -232,6 +247,55 @@ def create_app(drill: Drill | None = None) -> FastAPI:
         slot: int = Path(..., ge=0, le=16383), drill: Drill = Depends(get_drill)
     ) -> SlotBulkResult:
         return drill.delete_source_slot(slot)
+
+    # ------------------------------------------------------------ batch write
+    @app.post(
+        "/api/slots/{slot}/batch-write",
+        response_model=BatchWriteResult,
+        tags=["05-批量写键"],
+        summary="批量写键：同槽一组键值整批原子生效，返回写入节点（按迁槽阶段路由）",
+        description=(
+            "请求体 `items` 为 1..200 个 `{key, value}`，所有键的 CRC16/hash-tag 槽位"
+            "必须等于路径 `slot`。成功时整批在**同一个节点的一个 SQLite 事务**内提交，"
+            "响应 `node`/`nodes` 给出实际写入节点。\n\n"
+            "路由：台账 `source_owned`（迁槽前）→ node-a；`target_owned`（切槽后）→ node-b；"
+            "`migrating`（迁移中）→ 源端仍存留的键写 node-a，其余写 node-b。\n\n"
+            "整批拒绝（键值全部保持原样）：\n"
+            "- `422 batch_slot_mismatch`：有键跨槽（实际槽位与路径槽不一致）；\n"
+            "- `409 batch_cross_node`：迁移中同批键按存留路由到两个节点，无法跨库原子提交，"
+            "响应 `routing` 给出逐键路由与两端在场情况，需按节点拆批；\n"
+            "- `500 batch_commit_failed`：存储提交失败，事务已回滚。\n\n"
+            "写入源端的键会登记批量写标记；此后单键/整槽删源强制确认目标端已有同值最新值。"
+        ),
+    )
+    def batch_write_slot(
+        payload: BatchWriteRequest,
+        slot: int = Path(..., ge=0, le=16383, description="本批键共同归属的 Redis 槽 0..16383"),
+        drill: Drill = Depends(get_drill),
+    ) -> BatchWriteResult:
+        return drill.batch_write_keys(payload.items, slot=slot, note=payload.note)
+
+    # 路径别名（不单独出现在 /docs，规范路径仍是 /api/slots/{slot}/batch-write）。
+    app.post(
+        "/api/slots/{slot}/batch-write-keys",
+        response_model=BatchWriteResult,
+        tags=["05-批量写键"],
+        include_in_schema=False,
+    )(batch_write_slot)
+
+    @app.post(
+        "/api/batch-write",
+        response_model=BatchWriteResult,
+        tags=["05-批量写键"],
+        summary="顶层批量写：槽位由同批键（建议共享 hash tag）推导",
+        description=(
+            "订单服务入口：不把槽放在路径里，批次键必须全部哈希到同一个槽；"
+            "也可用可选 `slot` 显式指定并核对。其余原子性、路由与拒绝规则与"
+            " `POST /api/slots/{slot}/batch-write` 完全一致。"
+        ),
+    )
+    def batch_write_any(payload: BatchWriteAnyRequest, drill: Drill = Depends(get_drill)) -> BatchWriteResult:
+        return drill.batch_write_keys(payload.items, slot=payload.slot, note=payload.note)
 
     # ----------------------------------------------------------- drill controls
     @app.post(
@@ -399,11 +463,74 @@ curl -s -X POST http://localhost:8000/api/drill/faults -H 'Content-Type: applica
 curl -s http://localhost:8000/api/inventory | python3 -m json.tool
 curl -s -X DELETE http://localhost:8000/api/drill/faults</pre>
 
+  <h2>批量写键 curl 主线（独立流程，自带复位；对应 <code>/docs</code> 的 “05-批量写键”）</h2>
+  <pre># B0) 复位到干净种子：order:{batch-001}:* 四键都在源端槽 4877
+curl -s -X POST http://localhost:8000/api/drill/reset -H 'Content-Type: application/json' -d '{}'
+
+# B1) 迁槽前整批写 4 键：200，node="node-a"，nodes=["node-a"]，整批单事务一次生效
+curl -s -X POST http://localhost:8000/api/slots/4877/batch-write \
+  -H 'Content-Type: application/json' \
+  -d '{"items":[
+    {"key":"order:{batch-001}:meta","value":"paid-seq-1"},
+    {"key":"order:{batch-001}:items","value":"SKU-A1x2"},
+    {"key":"order:{batch-001}:payment","value":"alipay-txn-1"},
+    {"key":"order:{batch-001}:shipping","value":"sf-SF1234567890"}]}'
+
+# B2) 键跨槽（cart:user:1001 实际在槽 3725）-> 422 batch_slot_mismatch，整批原样
+curl -s -i -X POST http://localhost:8000/api/slots/4877/batch-write \
+  -H 'Content-Type: application/json' \
+  -d '{"items":[{"key":"order:{batch-001}:meta","value":"x"},{"key":"cart:user:1001","value":"y"}]}'
+
+# B3) 同槽键分属两端：meta 复制后删源（归 node-b），items 只复制不删（仍在 node-a）
+curl -s -X POST http://localhost:8000/api/migration/replicate -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:meta"}'
+curl -s -X POST http://localhost:8000/api/migration/delete-source -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:meta"}'
+curl -s -X POST http://localhost:8000/api/migration/replicate -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:items"}'
+#     这批需要写两个节点 -> 409 batch_cross_node，响应 routing 给出逐键路由；键值全部不变
+curl -s -i -X POST http://localhost:8000/api/slots/4877/batch-write \
+  -H 'Content-Type: application/json' \
+  -d '{"items":[
+    {"key":"order:{batch-001}:meta","value":"seq-9"},
+    {"key":"order:{batch-001}:items","value":"SKU-X"}]}'
+
+# B4) 复制后改值再删源：先复制 payment 旧值，再用批量写改成新值
+curl -s -X POST http://localhost:8000/api/drill/reset -H 'Content-Type: application/json' -d '{}'
+curl -s -X POST http://localhost:8000/api/migration/replicate -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:payment"}'
+curl -s -X POST http://localhost:8000/api/slots/4877/batch-write \
+  -H 'Content-Type: application/json' \
+  -d '{"items":[{"key":"order:{batch-001}:payment","value":"batch-seq-42"}]}'
+#     目标仍是旧值 -> 单键删源被强制 409 target_value_mismatch（batch_modified=true），源键保留
+curl -s -i -X POST http://localhost:8000/api/migration/delete-source -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:payment"}'
+#     重新复制最新值后删源 -> 200 deleted，batch_write_confirmed=true
+curl -s -X POST http://localhost:8000/api/migration/replicate -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:payment"}'
+curl -s -X POST http://localhost:8000/api/migration/delete-source -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:payment"}'
+
+# B5) 切槽后整批写 -> 路由 node-b：先整槽复制+删源，再批量写
+curl -s -X POST http://localhost:8000/api/drill/reset -H 'Content-Type: application/json' -d '{}'
+curl -s -X POST http://localhost:8000/api/slots/4877/replicate
+curl -s -X POST http://localhost:8000/api/slots/4877/delete-source
+curl -s -X POST http://localhost:8000/api/slots/4877/batch-write -H 'Content-Type: application/json' \
+  -d '{"items":[{"key":"order:{batch-001}:meta","value":"target-owned"}]}'</pre>
+
   <div class="toolbar">
     <button class="act" onclick="faultSlot(4877,'block_read')">注入槽 4877 待查</button>
     <button class="act" onclick="clearFaults()">解除全部故障</button>
     <button class="act danger" onclick="resetDrill()">重置演练</button>
   </div>
+
+  <h2>批量写键演示（订单 <code>batch-001</code> 的 4 个 hash-tag 键同属槽 4877）</h2>
+  <div class="toolbar">
+    <button class="act" onclick="batchWriteOrder()">① 整批写 4 键（迁槽前 → node-a，单事务原子生效）</button>
+    <button class="act" onclick="batchCrossNodeDemo()">② 制造同槽键分属两端后整批写（应 409 跨节点拒绝）</button>
+    <button class="act" onclick="batchChangeThenDeleteDemo()">③ 复制后改值再删源（守卫拦截 → 重新复制 → 删除）</button>
+  </div>
+  <pre id="batchOut">点击上方按钮，这里显示批量写 / 删源守卫的真实响应 JSON。</pre>
 
   <h2>同点清点结果（三份名单来自同一快照）</h2>
   <div id="slots">加载中…</div>
@@ -495,6 +622,70 @@ async function deleteSlot(slot){
   try{ const r=await api(`/api/slots/${slot}/delete-source`,{method:'POST'});
     toast(`槽 ${slot} 删源：删除 ${r.succeeded.length}，守卫拦截 ${r.blocked.length}`); await loadAll(); }
   catch(e){ toast('删源失败：'+e.message,false); }
+}
+
+// ------------------------------------------------- 批量写键演示（槽 4877）
+const BATCH_KEYS = [
+  "order:{batch-001}:meta", "order:{batch-001}:items",
+  "order:{batch-001}:payment", "order:{batch-001}:shipping"
+];
+const batchOut = document.getElementById('batchOut');
+function showBatch(title, status, body){
+  batchOut.textContent = `# ${title}\nHTTP ${status}\n` + JSON.stringify(body, null, 2);
+}
+async function postJson(path, payload){
+  const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'},
+                              body: JSON.stringify(payload)});
+  let body = null; try { body = await r.json(); } catch(e) {}
+  return {status:r.status, body};
+}
+async function batchWriteOrder(){
+  const seq = Date.now() % 100000;
+  const items = BATCH_KEYS.map((k,i)=>({key:k,
+    value: JSON.stringify({order:'batch-001', seq:seq, part:i+1, at:new Date().toISOString()})}));
+  const {status, body} = await postJson('/api/slots/4877/batch-write', {items, note:'首页批量写演示'});
+  showBatch('① 批量写槽 4877 的四个订单键（整批单事务）', status, body);
+  if(status===200){ toast(`整批 ${body.item_count} 键一次生效，写入节点 ${body.node}（cluster_version v${body.cluster_version}）`); }
+  else { toast('批量写被拒绝：'+(body&&body.error||status), false); }
+  loadAll(true);
+}
+async function batchCrossNodeDemo(){
+  await postJson('/api/drill/reset', {});
+  await postJson('/api/migration/replicate', {key:BATCH_KEYS[0]});   // meta 复制
+  await postJson('/api/migration/delete-source', {key:BATCH_KEYS[0]}); // meta 删源 -> 归 node-b
+  await postJson('/api/migration/replicate', {key:BATCH_KEYS[1]});   // items 复制但不删 -> 仍在 node-a
+  const items = [
+    {key:BATCH_KEYS[0], value: JSON.stringify({seq:901})},
+    {key:BATCH_KEYS[1], value: JSON.stringify({seq:902})},
+  ];
+  const {status, body} = await postJson('/api/slots/4877/batch-write', {items});
+  showBatch('② 同槽键分属两端：meta 路由 node-b、items 路由 node-a → 跨节点整批拒绝', status, body);
+  toast(status===409 ? '已按规则整批拒绝（409 batch_cross_node），键值保持原样'
+                     : '意外状态 HTTP '+status, status===409);
+  loadAll(true);
+}
+async function batchChangeThenDeleteDemo(){
+  await postJson('/api/drill/reset', {});
+  const key = BATCH_KEYS[2];  // payment
+  await postJson('/api/migration/replicate', {key});  // 先复制种子旧值到目标
+  const seq = Date.now() % 100000;
+  const bw = await postJson('/api/slots/4877/batch-write',
+    {items:[{key, value: JSON.stringify({seq:seq, changed:'after-replicate'})}]});
+  const del1 = await postJson('/api/migration/delete-source', {key});  // 目标仍旧值 -> 强制拦截
+  const rep2 = await postJson('/api/migration/replicate', {key});      // 把最新值复制到目标
+  const del2 = await postJson('/api/migration/delete-source', {key});  // 确认一致 -> 删除
+  showBatch('③ 复制后批量改值 → 首次删源被拦截 → 重新复制 → 删源成功', del2.status, {
+    batch_write: {status:bw.status, node:bw.body&&bw.body.node, batch_id:bw.body&&bw.body.batch_id},
+    first_delete_blocked: {status:del1.status, error:del1.body&&del1.body.error,
+                           message:del1.body&&del1.body.message, batch_modified:del1.body&&del1.body.batch_modified},
+    re_replicate_latest: {status:rep2.status, outcome:rep2.body&&rep2.body.outcome},
+    second_delete: {status:del2.status, outcome:del2.body&&del2.body.outcome,
+                    batch_write_confirmed:del2.body&&del2.body.batch_write_confirmed},
+  });
+  toast(del1.status===409 && del2.status===200
+    ? '守卫按预期拦截旧值删除；同步最新值后删源成功'
+    : '流程结果异常，请查看下方 JSON', del1.status===409 && del2.status===200);
+  loadAll(true);
 }
 loadAll();
 setInterval(()=>{ if(!document.hidden) loadAll(true); }, 15000);

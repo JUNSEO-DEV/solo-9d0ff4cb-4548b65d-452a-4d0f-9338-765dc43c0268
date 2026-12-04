@@ -167,6 +167,133 @@ def main() -> int:
     check("审计包含 replicate / delete_source 事件",
           {"replicate", "delete_source"} <= actions, str(actions))
 
+    # ============================================================
+    # 批量写键（同一订单 batch-001 的 4 个同 tag 键 -> 槽 4877）
+    # ============================================================
+    print("-- 批量写：复位到干净种子现场 --")
+    request("POST", "/api/drill/reset", {})
+
+    order_keys = [
+        "order:{batch-001}:meta", "order:{batch-001}:items",
+        "order:{batch-001}:payment", "order:{batch-001}:shipping",
+    ]
+
+    def node_key_value(node: str, key: str) -> str | None:
+        q = urllib.parse.quote(key)
+        st, data, _ = request("GET", f"/api/keys?node={node}&key={q}")
+        if st != 200 or data["count"] != 1:
+            return None
+        return data["keys"][0]["value"]
+
+    print("-- 批量写 ①：迁槽前整批写 4 键 -> 200 且写入节点 node-a，整批一次生效 --")
+    batch_values = {k: json.dumps({"batch_write": "v1", "key": k}, ensure_ascii=False) for k in order_keys}
+    status, bw, raw_bw = request("POST", f"/api/slots/{target_slot}/batch-write",
+                                 {"items": [{"key": k, "value": v} for k, v in batch_values.items()],
+                                  "note": "smoke 批量写"})
+    check("批量写整批生效 -> 200，item_count=4，node=node-a，nodes=['node-a']",
+          status == 200 and bw["item_count"] == 4 and bw["node"] == "node-a"
+          and bw["nodes"] == ["node-a"] and bw["phase"] == "source_owned"
+          and len(bw["items"]) == 4 and all(i["node"] == "node-a" for i in bw["items"]),
+          f"status={status} body={raw_bw[:300]}")
+    check("批量写返回 batch_id 与 cluster_version", bool(bw.get("batch_id", "").startswith("batch-"))
+          and isinstance(bw.get("cluster_version"), int))
+    for key, value in batch_values.items():
+        check(f"源库存 {key} 已是批量新值", node_key_value("node-a", key) == value)
+    check("迁槽前目标端仍无这 4 键",
+          all(node_key_value("node-b", k) is None for k in order_keys))
+
+    print("-- 批量写 ②：键跨槽 -> 422 batch_slot_mismatch，整批保持原样 --")
+    cross_value = json.dumps({"cross_slot": True})
+    status, cross, raw_cross = request("POST", f"/api/slots/{target_slot}/batch-write",
+                                       {"items": [
+                                           {"key": order_keys[0], "value": cross_value},
+                                           {"key": "cart:user:1001", "value": cross_value}]})
+    check("跨槽批量 -> 422 batch_slot_mismatch 且列出越槽键",
+          status == 422 and cross.get("error") == "batch_slot_mismatch"
+          and any(m["key"] == "cart:user:1001" for m in cross.get("mismatches", [])),
+          f"status={status} body={raw_cross[:300]}")
+    check("跨槽被拒后 4877 键值仍是上一批已提交值（整批原样）",
+          node_key_value("node-a", order_keys[0]) == batch_values[order_keys[0]]
+          and node_key_value("node-a", "cart:user:1001") != cross_value)
+
+    print("-- 批量写 ③：同槽键分属两端 -> 409 batch_cross_node 整批拒绝 --")
+    request("POST", "/api/drill/reset", {})
+    # meta：复制后删源 -> 只在 node-b；items：复制不删 -> 源端仍存留
+    status, _r, _ = request("POST", "/api/migration/replicate", {"key": order_keys[0]})
+    check("分属演练准备：复制 meta -> 200", status == 200)
+    status, _d, _ = request("POST", "/api/migration/delete-source", {"key": order_keys[0]})
+    check("分属演练准备：删 meta 源 -> 200（meta 归目标）", status == 200)
+    status, _r, _ = request("POST", "/api/migration/replicate", {"key": order_keys[1]})
+    check("分属演练准备：复制 items 不删源 -> 200（items 仍在源端）", status == 200)
+
+    meta_seed_target = node_key_value("node-b", order_keys[0])
+    items_seed_source = node_key_value("node-a", order_keys[1])
+    split_batch = [
+        {"key": order_keys[0], "value": json.dumps({"route": "target"})},
+        {"key": order_keys[1], "value": json.dumps({"route": "source"})},
+    ]
+    status, xn, raw_xn = request("POST", f"/api/slots/{target_slot}/batch-write", {"items": split_batch})
+    check("同槽键分属两端的批量 -> 409 batch_cross_node，nodes_required 含两端",
+          status == 409 and xn.get("error") == "batch_cross_node"
+          and set(xn.get("nodes_required", [])) == {"node-a", "node-b"},
+          f"status={status} body={raw_xn[:400]}")
+    check("跨节点被拒后两端键值均保持原样",
+          node_key_value("node-b", order_keys[0]) == meta_seed_target
+          and node_key_value("node-a", order_keys[1]) == items_seed_source
+          and node_key_value("node-a", order_keys[0]) is None)
+
+    print("-- 批量写 ④：复制后改值再删源 -> 强制确认目标最新值 --")
+    pay_key = order_keys[2]
+    status, _r, _ = request("POST", "/api/migration/replicate", {"key": pay_key})
+    check("payment 先复制种子旧值 -> 200", status == 200)
+    pay_new = json.dumps({"payment": "batch-changed-after-replicate", "seq": 7})
+    status, bw2, raw_bw2 = request("POST", f"/api/slots/{target_slot}/batch-write",
+                                   {"items": [{"key": pay_key, "value": pay_new}]})
+    check("复制后批量改 payment -> 200 写源 node-a",
+          status == 200 and bw2["node"] == "node-a" and bw2["items"][0]["outcome"] == "updated",
+          f"status={status} body={raw_bw2[:300]}")
+    status, del_block, raw_db = request("POST", "/api/migration/delete-source", {"key": pay_key})
+    check("改值后目标仍是旧值：单键删源 -> 409 target_value_mismatch（batch_modified=true）",
+          status == 409 and del_block.get("error") == "target_value_mismatch"
+          and del_block.get("batch_modified") is True,
+          f"status={status} body={raw_db[:300]}")
+    check("守卫拦截后源键保留且为批量新值", node_key_value("node-a", pay_key) == pay_new)
+
+    status, slot_del, raw_sd = request("POST", f"/api/slots/{target_slot}/delete-source")
+    pay_blocked = next((b for b in slot_del.get("blocked", []) if b["key"] == pay_key), None)
+    check("整槽删源同样拦截批量改值键（blocked 含 payment，batch_modified=true）",
+          status == 200 and pay_blocked is not None
+          and pay_blocked["reason"] == "target_value_mismatch"
+          and pay_blocked["batch_modified"] is True,
+          f"body={raw_sd[:400]}")
+
+    status, rep2, raw_r2 = request("POST", "/api/migration/replicate", {"key": pay_key})
+    check("重新复制最新值 -> 200 updated",
+          status == 200 and rep2.get("outcome") == "updated", f"body={raw_r2[:200]}")
+    status, del_ok, raw_do = request("POST", "/api/migration/delete-source", {"key": pay_key})
+    check("目标确认最新值后删源 -> 200 deleted 且 batch_write_confirmed=true",
+          status == 200 and del_ok.get("outcome") == "deleted"
+          and del_ok.get("batch_write_confirmed") is True,
+          f"status={status} body={raw_do[:300]}")
+    check("删源后源端无 payment、目标端为批量新值",
+          node_key_value("node-a", pay_key) is None and node_key_value("node-b", pay_key) == pay_new)
+
+    print("-- 批量写 ⑤：切槽后整批写 -> 路由目标 node-b --")
+    request("POST", "/api/drill/reset", {})
+    request("POST", f"/api/slots/{target_slot}/replicate")
+    status, sd2, _ = request("POST", f"/api/slots/{target_slot}/delete-source")
+    check("前置：槽 4877 整槽迁完", status == 200 and sd2.get("blocked") == [])
+    status, bw3, raw_bw3 = request("POST", f"/api/slots/{target_slot}/batch-write",
+                                    {"items": [
+                                        {"key": order_keys[0], "value": '{"phase":"target_owned"}'},
+                                        {"key": order_keys[3], "value": '{"phase":"target_owned"}'}]})
+    check("切槽后批量写 -> 200 且写入节点 node-b",
+          status == 200 and bw3.get("node") == "node-b" and bw3.get("phase") == "target_owned",
+          f"status={status} body={raw_bw3[:300]}")
+    check("切槽后批量值落在目标端、源端该槽为空",
+          node_key_value("node-b", order_keys[0]) == '{"phase":"target_owned"}'
+          and node_key_value("node-a", order_keys[0]) is None)
+
     print("-- 待查演练：阻断另一个种子槽，其余槽照常 --")
     # 先复位出一个干净的多槽现场，选另一个种子槽做待查
     request("POST", "/api/drill/reset", {})

@@ -31,3 +31,11 @@ def test_smoke_script_end_to_end(live_server: str) -> None:
     assert "复制后源节点库存仍有该键（未删源）" in proc.stdout
     assert "目标无键删源 -> 409 target_key_missing" in proc.stdout
     assert "标记 pending_check 且名单为 null" in proc.stdout
+    # 批量写键二期场景
+    assert "批量写整批生效 -> 200" in proc.stdout
+    assert "跨槽批量 -> 422 batch_slot_mismatch" in proc.stdout
+    assert "同槽键分属两端的批量 -> 409 batch_cross_node" in proc.stdout
+    assert "改值后目标仍是旧值：单键删源 -> 409 target_value_mismatch" in proc.stdout
+    assert "整槽删源同样拦截批量改值键" in proc.stdout
+    assert "目标确认最新值后删源 -> 200 deleted 且 batch_write_confirmed=true" in proc.stdout
+    assert "切槽后批量写 -> 200 且写入节点 node-b" in proc.stdout
